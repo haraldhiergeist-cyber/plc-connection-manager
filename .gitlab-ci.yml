@@ -1,0 +1,122 @@
+# Standalone plc-connection-manager: GitLab -> Maven -> Harbor -> GitOps Infra -> Fleet
+# Mirrors the working rootless BuildKit approach from the Quarkus platform.
+default:
+  tags:
+    - kubernetes
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+
+stages:
+  - test
+  - build
+  - image
+  - update-infra
+
+variables:
+  MAVEN_CLI_OPTS: '-B --no-transfer-progress'
+  HARBOR_PROJECT: industrial-quarkus
+  IMAGE_NAME: plc-connection-manager
+  INFRA_PROJECT_PATH: harald-lab/industrial-data-platform-quarkus-infra
+  INFRA_BRANCH: main
+  INFRA_APP_PATH: api/plc-connection-manager/overlays/dev
+
+cache:
+  key: 'maven-$CI_PROJECT_ID'
+  paths:
+    - .m2/repository/
+
+.maven:
+  image: maven:3.9.16-eclipse-temurin-21
+  before_script:
+    - export MAVEN_OPTS="-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+
+unit-test:
+  extends: .maven
+  stage: test
+  script:
+    - mvn $MAVEN_CLI_OPTS test
+
+build-app:
+  extends: .maven
+  stage: build
+  script:
+    - mvn $MAVEN_CLI_OPTS package -DskipTests
+  artifacts:
+    paths:
+      - target/quarkus-app/
+    expire_in: 1 day
+
+publish-image:
+  stage: image
+  image:
+    name: moby/buildkit:rootless
+    entrypoint: ['']
+  variables:
+    BUILDKITD_FLAGS: '--oci-worker-no-process-sandbox'
+    DOCKER_CONFIG: '$CI_PROJECT_DIR/.docker'
+  needs:
+    - job: build-app
+      artifacts: true
+  before_script:
+    - |
+      set -eu
+      : "${HARBOR_HOST:?Set HARBOR_HOST in CI variables}"
+      : "${HARBOR_USERNAME:?Set HARBOR_USERNAME in CI variables}"
+      : "${HARBOR_PASSWORD:?Set HARBOR_PASSWORD in CI variables}"
+      mkdir -p "$DOCKER_CONFIG"
+      AUTH="$(printf '%s' "${HARBOR_USERNAME}:${HARBOR_PASSWORD}" | base64 | tr -d '\n')"
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$HARBOR_HOST" "$AUTH" > "$DOCKER_CONFIG/config.json"
+      chmod 600 "$DOCKER_CONFIG/config.json"
+      unset AUTH
+  script:
+    - |
+      set -eu
+      FULL_IMAGE="${HARBOR_HOST}/${HARBOR_PROJECT}/${IMAGE_NAME}:${CI_COMMIT_SHA}"
+      buildctl-daemonless.sh build \
+        --frontend dockerfile.v0 \
+        --local "context=${CI_PROJECT_DIR}" \
+        --local "dockerfile=${CI_PROJECT_DIR}" \
+        --opt filename=Dockerfile \
+        --output "type=image,name=${FULL_IMAGE},push=true"
+  after_script:
+    - rm -f "$CI_PROJECT_DIR/.docker/config.json"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+update-infra:
+  stage: update-infra
+  image: alpine:3.22
+  resource_group: industrial-quarkus-infra
+  needs: [publish-image]
+  before_script:
+    - apk add --no-cache git yq-go ca-certificates
+    - git config --global user.name sharvester-gitlab-ci
+    - git config --global user.email "gitlab-ci@${CI_SERVER_HOST}"
+  script:
+    - |
+      set -eu
+      : "${INFRA_REPO_TOKEN:?Set INFRA_REPO_TOKEN with write_repository on Infra}"
+      : "${HARBOR_HOST:?Set HARBOR_HOST in CI variables}"
+      GIT_AUTH="$(printf 'oauth2:%s' "$INFRA_REPO_TOKEN" | base64 | tr -d '\n')"
+      git -c "http.extraHeader=Authorization: Basic ${GIT_AUTH}" \
+        clone --branch "$INFRA_BRANCH" "${CI_SERVER_URL}/${INFRA_PROJECT_PATH}.git" infra
+      cd infra
+      FILE="${INFRA_APP_PATH}/kustomization.yaml"
+      test -f "$FILE" || { echo "Missing $FILE: merge the infra feature first" >&2; exit 1; }
+      export FULL_NAME="${HARBOR_HOST}/${HARBOR_PROJECT}/${IMAGE_NAME}" IMAGE_TAG="$CI_COMMIT_SHA"
+      yq -e '.images[] | select(.name == strenv(FULL_NAME))' "$FILE" >/dev/null
+      yq -i '(.images[] | select(.name == strenv(FULL_NAME)).newTag) = strenv(IMAGE_TAG)' "$FILE"
+      git add "$FILE"
+      if ! git diff --cached --quiet; then
+        git commit -m "${IMAGE_NAME} -> ${IMAGE_TAG} [skip ci]"
+        git -c "http.extraHeader=Authorization: Basic ${GIT_AUTH}" push origin "$INFRA_BRANCH"
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
