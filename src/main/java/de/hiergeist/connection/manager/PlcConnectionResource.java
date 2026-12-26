@@ -8,6 +8,7 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import jakarta.annotation.security.RolesAllowed;
+import jakarta.annotation.security.PermitAll;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
@@ -24,7 +25,6 @@ import java.util.*;
 @Path("/api/connections")
 @Produces(MediaType.APPLICATION_JSON)
 @Consumes(MediaType.APPLICATION_JSON)
-@RolesAllowed("admin")
 public class PlcConnectionResource {
     private static final ResourceDefinitionContext CONTEXT = new ResourceDefinitionContext.Builder()
             .withGroup("plc.hiergeist.de")
@@ -40,6 +40,7 @@ public class PlcConnectionResource {
 
     public record ActiveUpdate(Boolean active, String resourceVersion) {}
 
+    @PermitAll
     @GET
     public List<ConnectionDto> list() {
         try {
@@ -49,12 +50,14 @@ public class PlcConnectionResource {
         } catch (KubernetesClientException ex) { throw safeFailure(ex); }
     }
 
+    @PermitAll
     @GET @Path("{name}")
     public ConnectionDto get(@PathParam("name") String name) {
         try { return dto(required(name)); }
         catch (KubernetesClientException ex) { throw safeFailure(ex); }
     }
 
+    @RolesAllowed("plc-connections-write")
     @POST
     public Response create(ConnectionDto input) {
         ConnectionValidation.validate(input, false);
@@ -71,6 +74,7 @@ public class PlcConnectionResource {
         } catch (KubernetesClientException ex) { throw safeFailure(ex); }
     }
 
+    @RolesAllowed("plc-connections-write")
     @PUT @Path("{name}")
     public ConnectionDto update(@PathParam("name") String name, ConnectionDto input) {
         ConnectionValidation.validate(input, true);
@@ -84,6 +88,7 @@ public class PlcConnectionResource {
         } catch (KubernetesClientException ex) { throw safeFailure(ex); }
     }
 
+    @RolesAllowed("plc-connections-write")
     @PATCH @Path("{name}/active")
     public ConnectionDto active(@PathParam("name") String name, ActiveUpdate change) {
         if (change == null || change.active() == null || change.resourceVersion() == null
@@ -101,6 +106,7 @@ public class PlcConnectionResource {
         } catch (KubernetesClientException ex) { throw safeFailure(ex); }
     }
 
+    @RolesAllowed("plc-connections-write")
     @DELETE @Path("{name}")
     public Response delete(@PathParam("name") String name) {
         try {
