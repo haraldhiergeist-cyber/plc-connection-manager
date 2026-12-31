@@ -9,6 +9,7 @@ import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.annotation.security.PermitAll;
+import io.smallrye.common.annotation.Blocking;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.*;
 import jakarta.ws.rs.core.MediaType;
@@ -36,6 +37,7 @@ public class PlcConnectionResource {
 
     @Inject KubernetesClient client;
     @Inject ObjectMapper mapper;
+    @Inject PrometheusStatusClient prometheusStatus;
     @ConfigProperty(name = "plc.connections.namespace") String namespace;
 
     public record ActiveUpdate(Boolean active, String resourceVersion) {}
@@ -48,6 +50,20 @@ public class PlcConnectionResource {
                     .getItems().stream().map(this::dto)
                     .sorted(Comparator.comparing(ConnectionDto::name)).toList();
         } catch (KubernetesClientException ex) { throw safeFailure(ex); }
+    }
+
+    /**
+     * Public runtime status from Prometheus; the stored active flag remains the
+     * authoritative desired state. Returns UNKNOWN when monitoring is unavailable.
+     */
+    @PermitAll
+    @GET @Path("status")
+    @Blocking
+    public List<ConnectionRuntimeStatus> status() {
+        Map<String, String> observed = prometheusStatus.latestStates();
+        return list().stream()
+                .map(connection -> ConnectionRuntimeStatus.from(connection, observed))
+                .toList();
     }
 
     @PermitAll

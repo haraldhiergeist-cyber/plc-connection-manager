@@ -7,13 +7,13 @@ in the existing `industrial-data-platform-quarkus-infra` repository.
 
 ## API
 
-All paths require a valid **Keycloak Bearer Token** with realm role `admin`.
-The client has only namespace-scoped rights in Kubernetes.
+The GET endpoints are publicly readable. Mutating requests require a Keycloak Bearer token with the realm role `plc-connections-write`. The Kubernetes service account has only namespace-scoped rights.
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/connections` | List connections |
 | GET | `/api/connections/{name}` | Read connection |
+| GET | `/api/connections/status` | Runtime PLC connection statuses from internal Prometheus (`UNKNOWN` when unavailable) |
 | POST | `/api/connections` | Create |
 | PUT | `/api/connections/{name}` | Replace spec (requires resourceVersion) |
 | PATCH | `/api/connections/{name}/active` | Set desired active state (requires resourceVersion) |
@@ -35,7 +35,10 @@ Example POST body:
 ```
 
 The `active` flag is **desired** state; it is not the live PLC connectivity status.
-Use the Go collector's `/status` for real connection status (future API extension).
+The public `/api/connections/status` API aggregates live collector metrics from Prometheus.
+It only accepts a state if the collector's `up` metric equals 1 and both series were scraped recently.
+An inactive PLCConnection reports `DISABLED`; a missing, stale or unreachable collector reports `UNKNOWN`.
+A `CONNECTED` state means the collector reports a PLC connection; it does not guarantee all tags have GOOD quality or that data reached Kafka.
 The CRD must support `spec.active`; it is included in the prepared Infra feature branch.
 
 ## Local development
@@ -94,3 +97,14 @@ Add DNS/TLS and confirm Keycloak `admin` realm role before exposing writes.
 8. Check access as admin/non-admin and exercise `spec.active` hot reload.
 
 Do not change the live Operator or standalone Go Collector as part of this deployment.
+
+## Runtime monitoring
+
+The Connection Manager queries Prometheus **server-side**; the browser never contacts Prometheus directly.
+Set `PROMETHEUS_URL` to the internal Prometheus base URL (default:
+`http://kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090`).
+The optional `PROMETHEUS_MAX_AGE_SECONDS` defaults to 90 (with 30-second scrapes).
+The Prometheus Operator PodMonitor for the Go collectors must provide the
+`plc_connection` label. If Prometheus is down, the public API still returns
+an `UNKNOWN` state rather than a stale success. There is no new Keycloak role
+and no public Prometheus Ingress.
